@@ -6,6 +6,7 @@ import os
 import argparse
 import threading
 import select
+import json
 
 from pymetasploit3.msfrpc import MsfRpcClient
 
@@ -25,127 +26,140 @@ except ImportError:
 
 # Regex to extract the standard msfconsole prompt
 PROMPT_REGEX = re.compile(r'(msf\d*(?:\s+[^>]+)?\s*>\s*)$')
-
+ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 # ===================================================
 # Background Session Watcher Thread
 # ===================================================
 def session_watcher(client, console, state):
-    """
-    Monitors session count in the background and displays an interrupt notification
-    containing source IP info and unread output when a new session is established.
-    """
+  try:
+    last_sessions = set(client.sessions.list.keys())
+  except Exception:
+    last_sessions = set()
+
+  while True:
     try:
-        last_sessions = set(client.sessions.list.keys())
+      current_sessions_dict = client.sessions.list
+      current_sessions = set(current_sessions_dict.keys())
+      new_sessions = current_sessions - last_sessions
+
+      if new_sessions:
+        in_sess = state.get("in_session", False)
+
+        # 行を消去して先頭へ復帰
+        sys.stdout.write("\033[2K\r")
+        sys.stdout.flush()
+
+        # アラートを表示
+        for s_id in new_sessions:
+          s_info = current_sessions_dict.get(s_id, {})
+          peer_host = (
+              s_info.get("tunnel_peer", "").split(":")[0]
+              if s_info.get("tunnel_peer")
+              else None
+          )
+          if not peer_host:
+            peer_host = (
+                s_info.get("peer_host")
+                or s_info.get("session_host")
+                or "Unknown IP"
+            )
+
+          peer_port = (
+              s_info.get("session_port") or s_info.get("peer_port") or ""
+          )
+          port_str = f":{peer_port}" if peer_port else ""
+          s_type = s_info.get("type", "shell")
+
+          sys.stdout.write(
+              f"[!] Alert: New {s_type} session {s_id} established from"
+              f" {peer_host}{port_str}! (Total: {len(current_sessions)})\n"
+          )
+          sys.stdout.flush()
+
+       
+        if not in_sess:
+          time.sleep(0.5)
+          msf_extra_output = ""
+          for _ in range(3):
+            res = console.read()
+            data = res.get("data", "")
+            if data:
+              msf_extra_output += data
+            if not res.get("busy", False) and not data:
+              break
+            time.sleep(0.1)
+
+          if msf_extra_output:
+            cleaned_output = msf_extra_output.strip()
+            if cleaned_output:
+              sys.stdout.write(cleaned_output + "\n")
+
+          # プロンプトと入力中バッファを復元
+          try:
+            current_buffer = readline.get_line_buffer()
+          except Exception:
+            current_buffer = ""
+          prompt_str = state.get("prompt", "msf6 > ")
+          sys.stdout.write(f"\r{prompt_str}{current_buffer}")
+          sys.stdout.flush()
+
+        last_sessions = current_sessions
+
+      elif len(current_sessions) < len(last_sessions):
+        last_sessions = current_sessions
+
     except Exception:
-        last_sessions = set()
+      pass
 
-    while True:
-        try:
-            current_sessions_dict = client.sessions.list
-            current_sessions = set(current_sessions_dict.keys())
-            
-            # Extract newly added session IDs
-            new_sessions = current_sessions - last_sessions
-
-            if new_sessions:
-                # Save currently typed prompt and buffer
-                current_buffer = readline.get_line_buffer()
-                
-                # Clear the current line on screen
-                sys.stdout.write("\r" + " " * (len(state["prompt"]) + len(current_buffer) + 5) + "\r")
-
-                # Iterate over new sessions and print alerts with source IP information
-                for s_id in new_sessions:
-                    s_info = current_sessions_dict.get(s_id, {})
-                    
-                    # Extract source IP/port from session info (with fallback handling)
-                    peer_host = s_info.get('tunnel_peer', '').split(':')[0] if s_info.get('tunnel_peer') else None
-                    if not peer_host:
-                        peer_host = s_info.get('peer_host') or s_info.get('session_host') or 'Unknown IP'
-                    
-                    peer_port = s_info.get('session_port') or s_info.get('peer_port') or ''
-                    port_str = f":{peer_port}" if peer_port else ""
-
-                    s_type = s_info.get('type', 'shell')
-
-                    sys.stdout.write(f"[!] Alert: New {s_type} session {s_id} established from {peer_host}{port_str}! (Total: {len(current_sessions)})\n")
-
-                # Force flush pending system messages from Metasploit console
-                time.sleep(0.5)
-                msf_extra_output = ""
-                for _ in range(3):
-                    res = console.read()
-                    data = res.get('data', '')
-                    if data:
-                        msf_extra_output += data
-                    if not res.get('busy', False) and not data:
-                        break
-                    time.sleep(0.1)
-                
-                if msf_extra_output:
-                    sys.stdout.write(msf_extra_output.rstrip() + "\n")
-                
-                # Restore saved prompt and buffer
-                sys.stdout.write(f"{state['prompt']}{current_buffer}")
-                sys.stdout.flush()
-                
-                last_sessions = current_sessions
-            elif len(current_sessions) < len(last_sessions):
-                # Update session set if a session gets disconnected
-                last_sessions = current_sessions
-
-        except Exception:
-            pass
-        time.sleep(2)
+    time.sleep(2)
 
 
-def read_console_output(console, state, max_no_data=8, sleep_interval=0.05):
-    """
-    Synchronizes output for the Metasploit msfconsole.
-    """
-    full_buffer = ""
-    no_data_count = 0
-    time.sleep(0.1)
+def read_console_output(console, state, max_no_data=3, sleep_interval=0.05):
+
+  full_buffer = ""
+  no_data_count = 0
+  time.sleep(0.05)
+
+  while True:
+    res = console.read()
+    data = res.get('data', '')
+
+    if data:
+      full_buffer += data
+      no_data_count = 0
+      sys.stdout.write(data)
+      sys.stdout.flush()
+
     
-    while True:
-        res = console.read()
-        data = res.get('data', '')
-        is_busy = res.get('busy', False)
-        
-        if data:
-            full_buffer += data
-            no_data_count = 0
-            sys.stdout.write(data)
-            sys.stdout.flush()
-        else:
-            no_data_count += 1
+      clean_buffer = ANSI_ESCAPE.sub('', full_buffer)
+      match = PROMPT_REGEX.search(clean_buffer)
 
-        match = PROMPT_REGEX.search(full_buffer)
-        if match and not is_busy:
-            break
-            
-        if is_busy:
-            no_data_count = 0
-            time.sleep(sleep_interval)
-            continue
-            
-        if no_data_count >= max_no_data:
-            break
-            
-        time.sleep(sleep_interval)
 
-    if not full_buffer:
+      if match:
+        state['prompt'] = match.group(1)
         return
+    else:
+      no_data_count += 1
 
-    match = PROMPT_REGEX.search(full_buffer)
-    if match:
-        state["prompt"] = match.group(1)
+
+    if no_data_count >= max_no_data:
+      break
+
+    time.sleep(sleep_interval)
+
+  if not full_buffer:
+    return
+
+  clean_buffer = ANSI_ESCAPE.sub('', full_buffer)
+  match = PROMPT_REGEX.search(clean_buffer)
+  if match:
+    state['prompt'] = match.group(1)
+
+
 
 
 def interact_with_meterpreter_session(client, session_id):
-    """
-    Meterpreter セッションとの対話ループ
-    """
+
     try:
         current_session = client.sessions.session(session_id)
     except Exception as e:
@@ -162,27 +176,26 @@ def interact_with_meterpreter_session(client, session_id):
             if not cmd:
                 continue
 
-            # セッション脱出・終了コマンドのローカル処理
+
             if cmd in ['background', 'bg']:
                 print(f"[*] Backgrounding session {session_id}...")
                 break
 
             if cmd in ['exit', 'quit']:
                 print(f"[*] Terminating session {session_id}...")
-                # サーバー側へ exit を通知して破棄を試みる
+  
                 try:
                     current_session.write("exit\n")
                 except Exception:
                     pass
                 break
 
-            # 通常コマンドの送信
             output = current_session.run_with_output(cmd)
             if output:
                 print(output, end="")
 
         except KeyError:
-            # exit 実行時やセッション断絶時に発生する KeyError を無視して安全に抜ける
+
             print(f"\n[*] Session {session_id} closed.")
             break
         except KeyboardInterrupt:
@@ -194,29 +207,52 @@ def interact_with_meterpreter_session(client, session_id):
 
 
 def interact_with_shell_session(client, session_id):
-    """
-    Leverages the target's returned prompt as-is and eliminates manual prompt rendering
-    to prevent double prompt display ($ $).
-    """
-
     print(f"\n[*] Interacting with Session {session_id} (Shell)...")
-    print("[*] Press Ctrl+C or type 'background' to return to msfconsole.\n")
-    
-    # Read and clear buffered initial data immediately after connecting (contains the initial prompt)
-    res = client.call('session.shell_read', [session_id])
-    if res and res.get('data'):
-        sys.stdout.write(res['data'])
-        sys.stdout.flush()
+    print("[*] Press Ctrl+Z or type 'background' to return to msfconsole.\n")
+
+    stop_event = threading.Event()
+    io_lock = threading.Lock()
+    state = {"buffer": ""}
 
     # ===================================================
-    # Define single-character input function (read character without echo)
+    # 1. Output Thread (Normalize newlines to \r\n for rendering)
+    # ===================================================
+    def shell_reader_loop():
+        while not stop_event.is_set():
+            try:
+                res = client.call("session.shell_read", [session_id])
+                if res and res.get("data"):
+                    data = res["data"]
+
+
+                    normalized_data = data.replace("\r\n", "\n").replace("\n", "\r\n")
+
+                    with io_lock:
+  
+                        current_len = len(state["buffer"])
+                        sys.stdout.write("\r" + " " * (current_len + 5) + "\r")
+
+
+                        sys.stdout.write(normalized_data)
+                        sys.stdout.flush()
+
+                        sys.stdout.write(state["buffer"])
+                        sys.stdout.flush()
+                else:
+                    time.sleep(0.05)
+            except Exception:
+                break
+
+    reader_thread = threading.Thread(target=shell_reader_loop, daemon=True)
+    reader_thread.start()
+
+    # ===================================================
+    # 2. Single-Character Input Retrieval
     # ===================================================
     if IS_WINDOWS:
         def get_char():
-            return msvcrt.getch().decode('utf-8', errors='ignore')
+            return msvcrt.getch().decode("utf-8", errors="ignore")
     else:
-        import termios
-        import tty
         def get_char():
             fd = sys.stdin.fileno()
             old_settings = termios.tcgetattr(fd)
@@ -228,89 +264,78 @@ def interact_with_shell_session(client, session_id):
             return ch
 
     # ===================================================
-    # Main Interaction Loop
+    # 3. Input Processing Loop
     # ===================================================
-    while True:
-        try:
-            cmd_buffer = ""
-            escape_state = 0 # State flag to detect escape sequences such as arrow keys
+    escape_state = 0
 
-            while True:
-                ch = get_char()
-                
-                # Exit on Ctrl+C (ASCII code 3)
-                if ord(ch) == 3:
-                    raise KeyboardInterrupt
+    try:
+        while not stop_event.is_set():
+            ch = get_char()
 
-                # Confirm command on Enter key (CR / LF) and proceed to send
-                if ch in ('\r', '\n'):
-                    sys.stdout.write('\n')
+            if not ch:
+                time.sleep(0.01)
+                continue
+
+            if ord(ch) == 3:
+                with io_lock:
+                    state["buffer"] = ""  
+                client.call('session.shell_write', [session_id, "\x03"])
+                continue
+
+            if ord(ch) == 26:
+                print(f"\n[*] Backgrounding Session {session_id}...")
+                break
+
+            if ch in ('\r', '\n'):
+                with io_lock:
+   
+                    sys.stdout.write("\r\n")
                     sys.stdout.flush()
+
+                    cmd_to_send = state["buffer"]
+                    state["buffer"] = ""
+
+                trimmed = cmd_to_send.strip()
+                if trimmed in ["background", "bg"]:
+                    print(f"[*] Session {session_id} backgrounded.")
+                    break
+                if trimmed == "exit":
+                    client.call("session.shell_write", [session_id, "exit\n"])
+                    print(f"[*] Session {session_id} closed.")
                     break
 
-                # Backspace handling (Linux: 127 or 8)
-                if ord(ch) in (127, 8):
-                    if len(cmd_buffer) > 0:
-                        cmd_buffer = cmd_buffer[:-1]
-                        # Delete sequence to erase 1 character on screen
-                        sys.stdout.write('\b \b')
+                client.call("session.shell_write", [session_id, cmd_to_send + "\n"])
+                continue
+
+            if ord(ch) in (127, 8):
+                with io_lock:
+                    if len(state["buffer"]) > 0:
+                        state["buffer"] = state["buffer"][:-1]
+                        sys.stdout.write("\b \b")
                         sys.stdout.flush()
-                    continue
+                continue
 
-                # ---------------------------------------------------
-                # Control character filtering (Arrow keys, etc.)
-                # ---------------------------------------------------
-                if ord(ch) == 27:  # ESC (\x1b)
-                    escape_state = 1
-                    continue
-                elif escape_state == 1:
-                    if ch == '[':
-                        escape_state = 2
-                    else:
-                        escape_state = 0
-                    continue
-                elif escape_state == 2:
-                    # Ignore arrow keys (A, B, C, D)
-                    escape_state = 0
-                    continue
+            if ord(ch) == 27:
+                escape_state = 1
+                continue
+            elif escape_state == 1:
+                escape_state = 2 if ch == "[" else 0
+                continue
+            elif escape_state == 2:
+                escape_state = 0
+                continue
 
-                # Echo printable characters back to screen and append to buffer
-                if ord(ch) >= 32:  # Printable characters only
+            if ord(ch) >= 32:
+                with io_lock:
+                    state["buffer"] += ch
                     sys.stdout.write(ch)
                     sys.stdout.flush()
-                    cmd_buffer += ch
 
-            # Session handling
-            if cmd_buffer.strip() == 'background':
-                print(f"[*] Session {session_id} backgrounded.")
-                break
-            if cmd_buffer.strip() == 'exit':
-                client.call('session.shell_write', [session_id, "exit\n"])
-                print(f"[*] Session {session_id} closed.")
-                break
-
-            # Send command to target
-            client.call('session.shell_write', [session_id, cmd_buffer + "\n"])
-            
-            # Wait for and display response from target (includes the next prompt)
-            time.sleep(0.1)
-            for _ in range(8):
-                res = client.call('session.shell_read', [session_id])
-                if res and res.get('data'):
-                    output = res['data']
-                    # Remove command echo-back if sent by target to prevent duplicate display
-                    if output.startswith(cmd_buffer):
-                        output = output[len(cmd_buffer):].lstrip('\r\n')
-                    
-                    sys.stdout.write(output)
-                    sys.stdout.flush()
-                else:
-                    break
-                time.sleep(0.05)
-
-        except (KeyboardInterrupt, EOFError):
-            print(f"\n[*] Backgrounding Session {session_id}...")
-            break
+    except (KeyboardInterrupt, EOFError):
+        print(f"\n[*] Backgrounding Session {session_id}...")
+    finally:
+        stop_event.set()
+        reader_thread.join(timeout=1.0)
 
 def interactive_msfconsole(host, username, password, port):
     print(f"[*] Connecting to Metasploit RPC at {host}:{port} as {username}...")
@@ -324,18 +349,35 @@ def interactive_msfconsole(host, username, password, port):
     console = client.consoles.console()
     console_id = console.grid if hasattr(console, 'grid') else console.cid
 
-    print("[*] Creating module cache for auto-completion...")
+    cache_file = os.path.expanduser("~/.msf_modules_cache.json")
     cached_modules = []
-    try:
-        for m_type in ['exploits', 'auxiliary', 'post', 'payloads', 'encoders', 'nops']:
-            modules = getattr(client.modules, m_type)
-            prefix = m_type[:-1] if m_type != 'auxiliary' else 'auxiliary'
-            cached_modules.extend([f"{prefix}/{m}" for m in modules])
-        print(f"[+] Cached {len(cached_modules)} modules successfully.")
-    except Exception as e:
-        print(f"[-] Failed to create cache: {e}")
 
-    state = {"prompt": "msf6 > "}
+    if os.path.exists(cache_file):
+        try:
+            with open(cache_file, "r") as f:
+                cached_modules = json.load(f)
+            print(f"[+] Loaded {len(cached_modules)} modules from local cache.")
+        except Exception:
+            cached_modules = []
+
+    if not cached_modules:
+        print("[*] Creating module cache via RPC (First time only, may take seconds)...")
+        try:
+            for m_type in ['exploits', 'auxiliary', 'post', 'payloads', 'encoders', 'nops']:
+                modules = getattr(client.modules, m_type)
+                prefix = m_type[:-1] if m_type != 'auxiliary' else 'auxiliary'
+                cached_modules.extend([f"{prefix}/{m}" for m in modules])
+            
+            with open(cache_file, "w") as f:
+                json.dump(cached_modules, f)
+            print(f"[+] Cached {len(cached_modules)} modules successfully.")
+        except Exception as e:
+            print(f"[-] Failed to create cache: {e}")
+
+    state = {
+            "prompt": "msf6 > ",
+            "in_session": False   
+        }
 
     # ---------------------------------------------------
     # Launch monitoring thread with console object passed
@@ -406,11 +448,18 @@ def interactive_msfconsole(host, username, password, port):
                         continue
 
                     s_type = s_info.get('type', '').lower()
-                    if s_type == 'meterpreter':
-                        interact_with_meterpreter_session(client, session_id)
-                    else:
-                        interact_with_shell_session(client, session_id)
-                    
+
+
+                    state["in_session"] = True
+                    try:
+                        if s_type == 'meterpreter':
+                            interact_with_meterpreter_session(client, session_id)
+                        else:
+                            interact_with_shell_session(client, session_id)
+                    finally:
+
+                        state["in_session"] = False
+
                     console.write("\n")
                     read_console_output(console, state)
                     continue
