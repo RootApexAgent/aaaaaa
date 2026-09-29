@@ -70,11 +70,11 @@ def session_watcher(client, console, state):
           port_str = f":{peer_port}" if peer_port else ""
           s_type = s_info.get("type", "shell")
 
-          sys.stdout.write(
-              f"[!] Alert: New {s_type} session {s_id} established from"
-              f" {peer_host}{port_str}! (Total: {len(current_sessions)})\n"
-          )
-          sys.stdout.flush()
+          # sys.stdout.write(
+          #     f"[!] Alert: New {s_type} session {s_id} established from"
+          #     f" {peer_host}{port_str}! (Total: {len(current_sessions)})\n"
+          # )
+          # sys.stdout.flush()
 
        
         if not in_sess:
